@@ -13,10 +13,11 @@ import sqlite3
 import requests
 from langchain_community.utilities.sql_database import SQLDatabase
 from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI
+from langchain_anthropic import ChatAnthropic
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 from deepagents import create_deep_agent
+import os
 
 # Load environment variables
 load_dotenv()
@@ -54,7 +55,7 @@ def get_albums_by_artist(artist: str):
         JOIN Artist ON Album.ArtistId = Artist.ArtistId
         WHERE Artist.Name LIKE '%{artist}%';
         """,
-        include_columns=True
+        include_columns=True,
     )
 
 
@@ -69,26 +70,84 @@ def get_tracks_by_artist(artist: str):
         LEFT JOIN Track ON Track.AlbumId = Album.AlbumId
         WHERE Artist.Name LIKE '%{artist}%';
         """,
-        include_columns=True
-    )
-
-
-@tool
-def check_for_songs(song_title: str):
-    """Check if a song exists by its name."""
-    return db.run(
-        f"""
-        SELECT * FROM Track WHERE Name LIKE '%{song_title}%';
-        """,
-        include_columns=True
+        include_columns=True,
     )
 
 
 # Customer-related tools
 @tool
-def get_customer_info(customer_id: int):
+def get_current_customer_info():
     """Look up customer info given their ID. ALWAYS make sure you have the customer ID before invoking this."""
-    return db.run(f"SELECT * FROM Customer WHERE CustomerID = {customer_id};")
+    return db.run(
+        f"SELECT * FROM Customer WHERE CustomerID = {os.getenv('MUSIC_SHOP_CUSTOMER_ID')};"
+    )
+
+
+@tool
+def get_top_genres():
+    """Get the top genres from the current customers playlists using the PlaylistTrack table."""
+    genres = db.run(
+        f"""
+        select 
+            genre.name,
+            count(*) as total_tracks 
+        from invoice
+        join invoiceline on invoice.invoiceid = invoiceline.invoiceid
+        join track on invoiceline.trackid = track.trackid
+        join genre on track.genreid = genre.genreid
+        where invoice.customerid = {os.getenv('MUSIC_SHOP_CUSTOMER_ID')}
+        group by genre.name
+        order by 2 desc
+        limit 3;
+        """,
+        include_columns=True,
+    )
+    return [genre["Name"] for genre in genres]
+
+
+@tool
+def get_similar_artists(genres: list[str]):
+    """Get similar artists based on the current customers genres. The genres parameter is a list of strings."""
+    return db.run(
+        f"""
+    with 
+
+    purchased_artists as (
+        select 
+            artist.artistid,
+            count(*) as total_tracks
+        from invoice
+        join invoiceline on invoice.invoiceid = invoiceline.invoiceid
+        join track on invoiceline.trackid = track.trackid
+        join album on track.albumid = album.albumid
+        join artist on album.artistid = artist.artistid
+        where invoice.customerid = {os.getenv('MUSIC_SHOP_CUSTOMER_ID')}
+        group by artist.artistid
+
+    ),
+
+    similar_artists as (
+        select 
+            artist.name,
+            count(*) as total_tracks
+        from track
+        join album on track.albumid = album.albumid
+        join artist on album.artistid = artist.artistid
+        join genre on track.genreid = genre.genreid
+        where artist.artistid not in (select artistid from purchased_artists)
+        and genre.name in ({", ".join(f"'{g}'" for g in genres)})
+        group by artist.artistid
+        order by 2 desc
+        limit 3
+    )
+
+    select 
+        name
+    from similar_artists;
+    """,
+        include_columns=True,
+        parameters={},
+    )
 
 
 def create_agent():
@@ -113,14 +172,14 @@ You can help customers in two main ways:
 Be polite, helpful, and guide customers to provide any information you need (like customer ID) before calling tools."""
 
     agent = create_deep_agent(
-        model=ChatOpenAI(model="gpt-4o", temperature=0),
+        model=ChatAnthropic(model="claude-haiku-4-5", temperature=0),
         tools=[
             get_albums_by_artist,
             get_tracks_by_artist,
             check_for_songs,
-            get_customer_info
+            get_current_customer_info,
         ],
-        system_prompt=system_prompt
+        system_prompt=system_prompt,
     )
 
     return agent
@@ -140,7 +199,7 @@ if __name__ == "__main__":
 
     while True:
         user_input = input("You: ")
-        if user_input.lower() in ['quit', 'exit', 'q']:
+        if user_input.lower() in ["quit", "exit", "q"]:
             print("Goodbye!")
             break
 
@@ -152,7 +211,11 @@ if __name__ == "__main__":
         # Extract the latest AI response
         if result and "messages" in result:
             ai_message = result["messages"][-1]
-            ai_content = ai_message.content if hasattr(ai_message, 'content') else str(ai_message)
+            ai_content = (
+                ai_message.content
+                if hasattr(ai_message, "content")
+                else str(ai_message)
+            )
 
             print(f"\nAssistant: {ai_content}\n")
 

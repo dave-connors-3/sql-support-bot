@@ -1,8 +1,18 @@
-"""Run the interactive CLI: python -m music_shop"""
+"""Run the interactive CLI: python -m music_graph"""
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.types import Command
 
 from .agent import create_agent
+
+
+def _print_latest_assistant(msgs: list) -> None:
+    for m in reversed(msgs):
+        if isinstance(m, AIMessage):
+            text = m.content if isinstance(m.content, str) else str(m.content)
+            if text:
+                print(f"\nAssistant: {text}\n")
+            return
 
 
 def main() -> None:
@@ -24,15 +34,16 @@ def main() -> None:
             config=cli_config,
         )
 
-        if result and "messages" in result:
-            ai_message = result["messages"][-1]
-            ai_content = (
-                ai_message.content
-                if hasattr(ai_message, "content")
-                else str(ai_message)
-            )
+        while result.get("__interrupt__"):
+            _print_latest_assistant(list(result.get("messages") or []))
+            resume = input("You: ")
+            if resume.lower() in ["quit", "exit", "q"]:
+                print("Goodbye!")
+                return
+            result = agent.invoke(Command(resume=resume), config=cli_config)
 
-            print(f"\nAssistant: {ai_content}\n")
+        if result and result.get("messages"):
+            _print_latest_assistant(list(result["messages"]))
 
 
 if __name__ == "__main__":

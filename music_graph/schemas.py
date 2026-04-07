@@ -28,7 +28,6 @@ class MusicShopChatState(TypedDict):
     similar_artists: NotRequired[str]
     purchase_cart_track_ids: NotRequired[list[int]]
     purchase_invoice_draft: NotRequired[dict[str, Any]]
-    purchase_awaiting_confirmation: NotRequired[bool]
     approval_decision: NotRequired[str]
 
 

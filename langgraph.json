@@ -1,0 +1,8 @@
+{
+    "dependencies": [
+        "."
+    ],
+    "graphs": {
+        "agent": "music_graph.agent:create_agent"
+    }
+}

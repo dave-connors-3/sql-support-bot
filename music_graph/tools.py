@@ -155,14 +155,19 @@ def create_invoice_with_lines(track_ids: list[int]) -> str:
         if not cust:
             return "Customer not found."
         line_items: list[tuple[int, float, str]] = []
-        for tid in deduped:
-            row = conn.execute(
-                text("SELECT UnitPrice, Name FROM Track WHERE TrackId = :tid"),
-                {"tid": int(tid)},
-            ).first()
-            if row:
-                price, name = float(row[0]), str(row[1])
-                line_items.append((int(tid), price, name))
+        if deduped:
+            rows = conn.execute(
+                text(
+                    f"SELECT TrackId, UnitPrice, Name FROM Track WHERE TrackId IN ({','.join([':tid'+str(i) for i in range(len(deduped))])})"
+                ),
+                {f"tid{i}": tid for i, tid in enumerate(deduped)},
+            ).fetchall()
+            track_info = {row[0]: (float(row[1]), str(row[2])) for row in rows}
+            for tid in deduped:
+                info = track_info.get(tid)
+                if info:
+                    price, name = info
+                    line_items.append((int(tid), price, name))
         if not line_items:
             return "No valid TrackIds."
         total = sum(p for _, p, _ in line_items)

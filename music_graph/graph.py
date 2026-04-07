@@ -20,7 +20,7 @@ from .schemas import (
     ApprovalParse,
     CartSelection,
     IntentClassification,
-    RecommendFlowState,
+    MusicShopChatState,
 )
 from .tools import (
     create_invoice_with_lines,
@@ -57,13 +57,13 @@ def create_agent():
         }
 
     def route_entry(
-        state: RecommendFlowState,
+        state: MusicShopChatState,
     ) -> Literal["classify_intent", "purchase_parse_approval"]:
         if state.get("purchase_awaiting_confirmation"):
             return "purchase_parse_approval"
         return "classify_intent"
 
-    def classify_intent(state: RecommendFlowState) -> dict:
+    def classify_intent(state: MusicShopChatState) -> dict:
         last_human = next(
             (
                 m.content
@@ -90,7 +90,7 @@ def create_agent():
         return out
 
     def route_after_classify(
-        state: RecommendFlowState,
+        state: MusicShopChatState,
     ) -> Literal["recommend", "purchase", "artist_catalog"]:
         intent = state.get("intent")
         if intent == "recommend":
@@ -117,7 +117,7 @@ def create_agent():
                 return data
         return []
 
-    def purchase_gather_items(state: RecommendFlowState) -> dict:
+    def purchase_gather_items(state: MusicShopChatState) -> dict:
         system = SystemMessage(
             content=(
                 "You help customers buy digital tracks. "
@@ -226,14 +226,14 @@ def create_agent():
         return {"messages": new_messages, "purchase_cart_track_ids": cart}
 
     def route_after_purchase_gather(
-        state: RecommendFlowState,
+        state: MusicShopChatState,
     ) -> Literal["purchase_draft_invoice", "purchase_remind_select_track"]:
         ids = state.get("purchase_cart_track_ids") or []
         if len(ids) >= 1:
             return "purchase_draft_invoice"
         return "purchase_remind_select_track"
 
-    def purchase_remind_select_track(state: RecommendFlowState) -> dict:
+    def purchase_remind_select_track(state: MusicShopChatState) -> dict:
         return {
             "messages": [
                 AIMessage(
@@ -246,29 +246,28 @@ def create_agent():
             ]
         }
 
-    def purchase_draft_invoice(state: RecommendFlowState) -> dict:
+    def purchase_draft_invoice(state: MusicShopChatState) -> dict:
         ids = list(state.get("purchase_cart_track_ids") or [])
         lines: list[dict[str, Any]] = []
         with engine.connect() as conn:
-            for tid in ids:
-                row = (
-                    conn.execute(
-                        text(
-                            """
-                        SELECT Track.TrackId, Track.Name AS TrackName, Track.UnitPrice,
-                               Album.Title AS AlbumTitle, Artist.Name AS ArtistName
-                        FROM Track
-                        JOIN Album ON Track.AlbumId = Album.AlbumId
-                        JOIN Artist ON Album.ArtistId = Artist.ArtistId
-                        WHERE Track.TrackId = :tid
-                        """
-                        ),
-                        {"tid": int(tid)},
-                    )
-                    .mappings()
-                    .first()
+            if ids:
+                query = text(
+                    """
+                    SELECT Track.TrackId, Track.Name AS TrackName, Track.UnitPrice,
+                           Album.Title AS AlbumTitle, Artist.Name AS ArtistName
+                    FROM Track
+                    JOIN Album ON Track.AlbumId = Album.AlbumId
+                    JOIN Artist ON Album.ArtistId = Artist.ArtistId
+                    WHERE Track.TrackId IN :track_ids
+                    """
                 )
-                if row:
+                # SQLAlchemy requires tuple/list param for IN clause to be passed as a tuple
+                results = (
+                    conn.execute(query, {"track_ids": tuple(map(int, ids))})
+                    .mappings()
+                    .all()
+                )
+                for row in results:
                     lines.append(
                         {
                             "track_id": int(row["TrackId"]),
@@ -310,8 +309,8 @@ def create_agent():
             "messages": [reply],
         }
 
-    def purchase_parse_approval(state: RecommendFlowState) -> dict:
-        last = next(
+    def purchase_parse_approval(state: MusicShopChatState) -> dict:
+        human_response = next(
             (
                 str(m.content)
                 for m in reversed(state["messages"])
@@ -319,7 +318,7 @@ def create_agent():
             ),
             "",
         )
-        low = last.strip().lower()
+        human_response = human_response.strip().lower()
         yes_set = {
             "yes",
             "y",
@@ -331,12 +330,13 @@ def create_agent():
             "place the order",
             "go ahead",
             "do it",
+            "fire away",
         }
-        no_set = {"no", "n", "cancel", "stop", "abort", "don't", "do not"}
+        no_set = {"no", "n", "cancel", "stop", "abort", "don't", "do not", "never mind"}
 
-        if low in yes_set:
+        if human_response in yes_set:
             return {"approval_decision": "approve"}
-        if low in no_set:
+        if human_response in no_set:
             return {
                 "approval_decision": "reject",
                 **_clear_purchase_state(),
@@ -349,7 +349,7 @@ def create_agent():
                     )
                 ],
             }
-        ap = llm.with_structured_output(ApprovalParse).invoke(
+        approval = llm.with_structured_output(ApprovalParse).invoke(
             [
                 SystemMessage(
                     content=(
@@ -358,12 +358,12 @@ def create_agent():
                         "placing the order and being charged as drafted."
                     )
                 ),
-                HumanMessage(content=f"Their latest reply: {last!r}"),
+                HumanMessage(content=f"Their latest reply: {human_response!r}"),
             ]
         )
-        if ap.decision == "approve":
+        if approval.decision == "approve":
             return {"approval_decision": "approve"}
-        if ap.decision == "reject":
+        if approval.decision == "reject":
             return {
                 "approval_decision": "reject",
                 **_clear_purchase_state(),
@@ -386,13 +386,13 @@ def create_agent():
         }
 
     def route_after_approval(
-        state: RecommendFlowState,
+        state: MusicShopChatState,
     ) -> Literal["purchase_commit", "done"]:
         return (
             "purchase_commit" if state.get("approval_decision") == "approve" else "done"
         )
 
-    def purchase_commit(state: RecommendFlowState) -> dict:
+    def purchase_commit(state: MusicShopChatState) -> dict:
         draft = state.get("purchase_invoice_draft") or {}
         lines = draft.get("lines") or []
         track_ids = (
@@ -415,7 +415,7 @@ def create_agent():
             "messages": [AIMessage(content=str(result))],
         }
 
-    def artist_catalog_lookup(state: RecommendFlowState) -> dict:
+    def artist_catalog_lookup(state: MusicShopChatState) -> dict:
         """Single step: model may call album/track tools zero or more times, then replies."""
         model = llm.bind_tools(_artist_catalog_tools)
         system = SystemMessage(
@@ -428,7 +428,7 @@ def create_agent():
             )
         )
         thread: list[BaseMessage] = [system, *state["messages"]]
-        max_tool_rounds = 8
+        max_tool_rounds = 2
         for _ in range(max_tool_rounds):
             ai = model.invoke(thread)
             thread.append(ai)
@@ -456,16 +456,16 @@ def create_agent():
             ]
         }
 
-    def node_get_top_genres(state: RecommendFlowState) -> dict:
+    def node_get_top_genres(state: MusicShopChatState) -> dict:
         genres = get_top_genres.invoke({})
         return {"top_genres": genres}
 
-    def node_get_similar_artists(state: RecommendFlowState) -> dict:
+    def node_get_similar_artists(state: MusicShopChatState) -> dict:
         genres = state.get("top_genres") or []
         raw = get_similar_artists.invoke({"genres": genres})
         return {"similar_artists": str(raw)}
 
-    def present_recommendations(state: RecommendFlowState) -> dict:
+    def present_recommendations(state: MusicShopChatState) -> dict:
         genres = state.get("top_genres", [])
         artists_blob = state.get("similar_artists", "")
         reply = llm.invoke(
@@ -488,7 +488,7 @@ def create_agent():
         )
         return {"messages": [reply]}
 
-    graph = StateGraph(RecommendFlowState)
+    graph = StateGraph(MusicShopChatState)
     graph.add_node("classify_intent", classify_intent)
     graph.add_node("get_top_genres", node_get_top_genres)
     graph.add_node("get_similar_artists", node_get_similar_artists)

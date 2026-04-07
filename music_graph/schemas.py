@@ -19,7 +19,7 @@ class IntentClassification(BaseModel):
     )
 
 
-class RecommendFlowState(TypedDict):
+class MusicShopChatState(TypedDict):
     """Graph state: messages plus branch-specific fields."""
 
     messages: Annotated[Sequence[BaseMessage], add_messages]

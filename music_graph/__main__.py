@@ -6,8 +6,7 @@ from .graph import create_agent
 
 
 def main() -> None:
-    print("=== SQL Support Bot (LangGraph: recommend + catalog + purchase) ===\n")
-    print("Initializing graph (checkpointed thread)...\n")
+    print("=== Music Shop Support Bot (recommend + catalog + purchase) ===\n")
 
     agent = create_agent()
     cli_config = {"configurable": {"thread_id": "cli-session"}}

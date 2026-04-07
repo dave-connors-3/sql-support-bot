@@ -1,8 +1,8 @@
-"""Run the interactive CLI: python -m music_graph"""
+"""Run the interactive CLI: python -m music_shop"""
 
 from langchain_core.messages import HumanMessage
 
-from .graph import create_agent
+from .agent import create_agent
 
 
 def main() -> None:

@@ -3,7 +3,7 @@ LangGraph music-store agent: recommendations, artist catalog, and purchase flow.
 """
 
 from .database import db, engine
-from .graph import create_agent
+from .agent import create_agent
 from .messages import dict_messages_to_lc
 
 __all__ = [

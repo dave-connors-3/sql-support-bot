@@ -1,6 +1,5 @@
 """
-Customer support experiment: LangGraph scaffold for the **recommend** path
-(classify intent → get_top_genres → get_similar_artists → present recommendations).
+LangGraph music-store flows: recommendations, artist catalog (albums/tracks), and a purchase stub.
 """
 
 import ast
@@ -11,7 +10,13 @@ from typing import Annotated, Literal, NotRequired, Sequence, TypedDict
 
 from langchain_community.utilities.sql_database import SQLDatabase
 from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -127,15 +132,25 @@ def get_similar_artists(genres: list[str]):
     ),
 
     similar_artists as (
+        
         select 
+        
             artist.name,
             count(*) as total_tracks
+        
         from track
-        join album on track.albumid = album.albumid
-        join artist on album.artistid = artist.artistid
-        join genre on track.genreid = genre.genreid
-        where artist.artistid not in (select artistid from purchased_artists)
-        and genre.name in ({", ".join(f"'{g}'" for g in genres)})
+        join album 
+            on track.albumid = album.albumid
+        join artist 
+            on album.artistid = artist.artistid
+        join genre 
+            on track.genreid = genre.genreid
+        left join purchased_artists 
+            on artist.artistid = purchased_artists.artistid
+        
+        where 
+            purchased_artists.artistid is null
+            and genre.name in ({", ".join(f"'{g}'" for g in genres)})
         group by artist.artistid
         order by 2 desc
         limit 3
@@ -153,14 +168,17 @@ def get_similar_artists(genres: list[str]):
 class _IntentClassification(BaseModel):
     """Structured output for the classify_intent node."""
 
-    intent: Literal["recommend", "purchase"] = Field(
-        description='Use "recommend" for discovery, similar artists, or what to listen to next. '
-        'Use "purchase" for buying, checkout, orders, or payment.'
+    intent: Literal["recommend", "purchase", "artist_catalog"] = Field(
+        description=(
+            '"recommend": what to listen to next, similar artists, personalized suggestions. '
+            '"artist_catalog": list albums or songs/tracks by a named artist. '
+            '"purchase": buying, checkout, orders, payment.'
+        )
     )
 
 
 class RecommendFlowState(TypedDict):
-    """State for the recommend path: classify → tools → present."""
+    """Graph state: conversation plus optional recommend-branch scratch fields."""
 
     messages: Annotated[Sequence[BaseMessage], add_messages]
     intent: NotRequired[str]
@@ -170,14 +188,15 @@ class RecommendFlowState(TypedDict):
 
 def create_agent():
     """
-    LangGraph scaffold for the flowchart's **recommend** path:
+    Three branches after classify_intent:
 
-    START → classify_intent → get_top_genres → get_similar_artists
-    → present_recommendations → END
-
-    Non-recommend intents route to a stub and END (purchase path not implemented).
+    - recommend → get_top_genres → get_similar_artists → present_recommendations → END
+    - artist_catalog → one node: LLM chooses get_albums_by_artist and/or get_tracks_by_artist → END
+    - purchase → stub → END
     """
     llm = ChatAnthropic(model="claude-haiku-4-5", temperature=0)
+    _artist_catalog_tools = [get_albums_by_artist, get_tracks_by_artist]
+    _artist_tool_by_name = {t.name: t for t in _artist_catalog_tools}
 
     def classify_intent(state: RecommendFlowState) -> dict:
         last_human = next(
@@ -194,7 +213,7 @@ def create_agent():
                 SystemMessage(
                     content=(
                         "Classify the user's latest message. "
-                        "Output recommend or purchase only."
+                        "Output one of: recommend, purchase, artist_catalog."
                     )
                 ),
                 HumanMessage(content=str(last_human)),
@@ -204,8 +223,54 @@ def create_agent():
 
     def route_after_classify(
         state: RecommendFlowState,
-    ) -> Literal["recommend", "purchase"]:
-        return "recommend" if state.get("intent") == "recommend" else "purchase"
+    ) -> Literal["recommend", "purchase", "artist_catalog"]:
+        intent = state.get("intent")
+        if intent == "recommend":
+            return "recommend"
+        if intent == "artist_catalog":
+            return "artist_catalog"
+        return "purchase"
+
+    def artist_catalog_lookup(state: RecommendFlowState) -> dict:
+        """Single step: model may call album/track tools zero or more times, then replies."""
+        model = llm.bind_tools(_artist_catalog_tools)
+        system = SystemMessage(
+            content=(
+                "You help customers find music in our store catalog. "
+                "Use get_albums_by_artist when they ask about albums or releases by an artist. "
+                "Use get_tracks_by_artist when they ask about songs or tracks. "
+                "Call one tool, both, or neither if the artist name is missing—then ask briefly. "
+                "After tools return, summarize results clearly for the customer."
+            )
+        )
+        thread: list[BaseMessage] = [system, *state["messages"]]
+        max_tool_rounds = 8
+        for _ in range(max_tool_rounds):
+            ai = model.invoke(thread)
+            thread.append(ai)
+            tool_calls = getattr(ai, "tool_calls", None) or []
+            if not tool_calls:
+                return {"messages": [ai]}
+            for tc in tool_calls:
+                name = tc["name"]
+                args = tc.get("args") or {}
+                tool_call_id = tc["id"]
+                chosen = _artist_tool_by_name.get(name)
+                if chosen is None:
+                    obs = f"Unknown tool: {name}"
+                else:
+                    obs = chosen.invoke(args)
+                thread.append(ToolMessage(content=str(obs), tool_call_id=tool_call_id))
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        "I could not finish the catalog lookup in one pass. "
+                        "Please say the artist name again or ask for either albums or tracks only."
+                    )
+                )
+            ]
+        }
 
     def node_get_top_genres(state: RecommendFlowState) -> dict:
         genres = get_top_genres.invoke({})
@@ -244,8 +309,8 @@ def create_agent():
             "messages": [
                 AIMessage(
                     content=(
-                        "This graph scaffold only implements the recommend path; "
-                        "purchase intent is not wired yet."
+                        "Purchase and checkout are not wired in this graph yet. "
+                        "I can help with recommendations or looking up albums and tracks by artist."
                     )
                 )
             ]
@@ -257,18 +322,23 @@ def create_agent():
     graph.add_node("get_similar_artists", node_get_similar_artists)
     graph.add_node("present_recommendations", present_recommendations)
     graph.add_node("purchase_stub", purchase_stub)
+    graph.add_node("artist_catalog_lookup", artist_catalog_lookup)
 
     graph.add_edge(START, "classify_intent")
     graph.add_conditional_edges(
         "classify_intent",
         route_after_classify,
-        {"recommend": "get_top_genres", "purchase": "purchase_stub"},
+        {
+            "recommend": "get_top_genres",
+            "purchase": "purchase_stub",
+            "artist_catalog": "artist_catalog_lookup",
+        },
     )
     graph.add_edge("get_top_genres", "get_similar_artists")
     graph.add_edge("get_similar_artists", "present_recommendations")
     graph.add_edge("present_recommendations", END)
     graph.add_edge("purchase_stub", END)
-
+    graph.add_edge("artist_catalog_lookup", END)
     return graph.compile()
 
 
@@ -284,7 +354,7 @@ def _dict_messages_to_lc(turns: list[dict]) -> list[BaseMessage]:
 
 
 if __name__ == "__main__":
-    print("=== SQL Support Bot (LangGraph recommend scaffold) ===\n")
+    print("=== SQL Support Bot (LangGraph: recommend + artist catalog) ===\n")
     print("Initializing graph...\n")
 
     agent = create_agent()
